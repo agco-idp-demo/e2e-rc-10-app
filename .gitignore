@@ -1,0 +1,22 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+*.secret
+*.pem
+*.key
+*kubeconfig*
+
+# Python & MLOps artifacts
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+output/
+mlruns/
+*.db
+*_pipeline.json
+
+# OS files
+.DS_Store

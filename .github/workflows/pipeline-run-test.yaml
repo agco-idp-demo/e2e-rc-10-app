@@ -1,0 +1,281 @@
+name: Pipeline Run (test)
+
+on:
+  workflow_dispatch:
+    inputs:
+      entrypoint:
+        description: Path to pipeline entrypoint script (relative to repo root)
+        required: false
+        default: pipelines/run_pipeline.sh
+        type: string
+      dataset_source_uri:
+        description: GCS dataset URI (e.g. gs://<project>-eu-mlops-staging/datasets/...)
+        required: false
+        default: ''
+        type: string
+      gpu_type:
+        description: Optional GPU accelerator override (leave blank for EU L4->T4 failover)
+        required: false
+        default: ''
+        type: string
+      gpu_count:
+        description: Optional GPU count override
+        required: false
+        default: ''
+        type: string
+      build_image:
+        description: Build and push container image(s) via Cloud Build into Central Artifact Registry
+        required: false
+        default: true
+        type: boolean
+      wait_for_completion:
+        description: Wait for Vertex AI PipelineJob completion
+        required: false
+        default: true
+        type: boolean
+      extra_args:
+        description: Optional space-delimited extra CLI arguments (no shell metacharacters)
+        required: false
+        default: ''
+        type: string
+      sdk_ref:
+        description: Optional agco-mlops Git ref (branch, tag, or commit SHA) when installing from source (defaults to vars.SDK_GIT_REF or main)
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: pipeline-run-test
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    name: "Run ML Pipeline (test)"
+    if: github.ref == 'refs/heads/main'
+    runs-on: "ubuntu-latest"
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+    environment: "test"
+    env:
+      ENVIRONMENT: "test"
+      MLOPS_CONFIG_PATH: "config/mlops_config.test.yaml"
+      GOOGLE_CLOUD_PROJECT: ${{ vars.GOOGLE_CLOUD_PROJECT || vars.GCP_PROJECT_ID }}
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID || vars.GOOGLE_CLOUD_PROJECT }}
+      GOOGLE_CLOUD_REGION: ${{ vars.GOOGLE_CLOUD_REGION }}
+      CLOUD_BUILD_REGION: ${{ vars.CLOUD_BUILD_REGION }}
+      GCS_STAGING_BUCKET: ${{ vars.GCS_STAGING_BUCKET }}
+      ARTIFACT_REGISTRY_PROJECT: ${{ vars.ARTIFACT_REGISTRY_PROJECT }}
+      ARTIFACT_REGISTRY_LOCATION: ${{ vars.ARTIFACT_REGISTRY_LOCATION }}
+      ARTIFACT_REGISTRY_NAME: ${{ vars.ARTIFACT_REGISTRY_NAME }}
+      ARTIFACT_REGISTRY_REPO: ${{ vars.ARTIFACT_REGISTRY_REPO }}
+      IMAGE_NAME_PREFIX: ${{ vars.IMAGE_NAME_PREFIX }}
+      VERTEX_SERVICE_ACCOUNT: ${{ vars.VERTEX_SERVICE_ACCOUNT }}
+      MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+      VOXEL51_APP_URL: ${{ vars.VOXEL51_APP_URL }}
+      SDK_PYTHON_INDEX_URL: ${{ vars.SDK_PYTHON_INDEX_URL }}
+      SDK_GIT_REF: ${{ vars.SDK_GIT_REF }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Validate Environment Coordinates & Pipeline Entrypoint
+        id: validate
+        env:
+          INPUT_ENTRYPOINT: ${{ inputs.entrypoint }}
+          INPUT_SDK_REF: ${{ inputs.sdk_ref }}
+          WIF_PROVIDER: ${{ vars.WIF_PROVIDER }}
+          DEFAULT_SDK_PYTHON_INDEX_URL: ""
+        run: |
+          set -euo pipefail
+          if [[ -z "${INPUT_ENTRYPOINT}" || "${INPUT_ENTRYPOINT}" == /* || "${INPUT_ENTRYPOINT}" == *..* || "${INPUT_ENTRYPOINT}" == -* || -L "${INPUT_ENTRYPOINT}" ]]; then
+            echo "::error::Invalid entrypoint path '${INPUT_ENTRYPOINT}'; must be a relative, non-symlink file inside pipelines/."
+            exit 1
+          fi
+          if [ ! -f "${INPUT_ENTRYPOINT}" ]; then
+            echo "::error::Pipeline entrypoint '${INPUT_ENTRYPOINT}' not found. Add your Vertex AI pipeline code (for example, pipelines/run_pipeline.sh) and merge to main before triggering this workflow."
+            exit 1
+          fi
+          PIPELINES_ROOT="$(pwd -P)/pipelines"
+          RESOLVED_ENTRYPOINT="$(realpath -- "${INPUT_ENTRYPOINT}")"
+          if [[ "${RESOLVED_ENTRYPOINT}" != "${PIPELINES_ROOT}/"* ]]; then
+            echo "::error::Invalid entrypoint path '${INPUT_ENTRYPOINT}'; resolved path must remain inside pipelines/."
+            exit 1
+          fi
+          echo "entrypoint=${RESOLVED_ENTRYPOINT}" >> "$GITHUB_OUTPUT"
+          for name in GOOGLE_CLOUD_PROJECT GCP_PROJECT_ID GOOGLE_CLOUD_REGION CLOUD_BUILD_REGION GCS_STAGING_BUCKET ARTIFACT_REGISTRY_PROJECT ARTIFACT_REGISTRY_LOCATION ARTIFACT_REGISTRY_NAME ARTIFACT_REGISTRY_REPO IMAGE_NAME_PREFIX VERTEX_SERVICE_ACCOUNT WIF_PROVIDER; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing required GitHub Environment variable '${name}' in environment '${ENVIRONMENT}'."
+              exit 1
+            fi
+          done
+          EFFECTIVE_SDK="${SDK_PYTHON_INDEX_URL:-${DEFAULT_SDK_PYTHON_INDEX_URL:-}}"
+          EFFECTIVE_SDK_REF="${INPUT_SDK_REF:-${SDK_GIT_REF:-main}}"
+          if [ -n "${EFFECTIVE_SDK:-}" ]; then
+            if [ -n "${INPUT_SDK_REF:-}" ]; then
+              SAFE_REF="${INPUT_SDK_REF//$'\r'/ }"
+              SAFE_REF="${SAFE_REF//$'\n'/ }"
+              echo "::warning::Ignoring sdk_ref='${SAFE_REF}' because SDK_PYTHON_INDEX_URL is configured (wheel mode)."
+            fi
+            echo "sdk_mode=wheel" >> "$GITHUB_OUTPUT"
+            echo "SDK_PYTHON_INDEX_URL=${EFFECTIVE_SDK}" >> "$GITHUB_ENV"
+          else
+            if [[ ! "${EFFECTIVE_SDK_REF}" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "${EFFECTIVE_SDK_REF}" == -* ]] || [[ "${EFFECTIVE_SDK_REF}" == *..* ]]; then
+              echo "::error::Invalid SDK git ref '${EFFECTIVE_SDK_REF}'."
+              exit 1
+            fi
+            echo "sdk_mode=source" >> "$GITHUB_OUTPUT"
+            echo "sdk_git_ref=${EFFECTIVE_SDK_REF}" >> "$GITHUB_OUTPUT"
+          fi
+
+
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          project_id: ${{ vars.GOOGLE_CLOUD_PROJECT || vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.VERTEX_SERVICE_ACCOUNT }}
+
+      - name: Setup Google Cloud CLI
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        with:
+          project_id: ${{ vars.GOOGLE_CLOUD_PROJECT || vars.GCP_PROJECT_ID }}
+
+      - name: Verify Central Artifact Registry Access
+        run: |
+          set -euo pipefail
+          # Do NOT pass `--project` here: `gcloud` must resolve the central AR
+          # project (`prj-c-ar-h2h8`) directly from the full URI rather than
+          # overriding it with the tenant GCP project.
+          gcloud artifacts docker images list "${ARTIFACT_REGISTRY_REPO}" --limit=1
+
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+
+      - name: Generate token for agco-mlops SDK source access
+        id: sdk_token
+        if: steps.validate.outputs.sdk_mode == 'source'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ (vars.SDK_APP_CLIENT_ID != '' && secrets.SDK_APP_PRIVATE_KEY != '' && vars.SDK_APP_CLIENT_ID) || (vars.FOUNDATION_MODULES_APP_CLIENT_ID != '' && secrets.FOUNDATION_MODULES_APP_PRIVATE_KEY != '' && vars.FOUNDATION_MODULES_APP_CLIENT_ID) || (secrets.APP_PRIVATE_KEY != '' && (secrets.APP_CLIENT_ID || secrets.APP_ID)) || '' }}
+          private-key: ${{ (vars.SDK_APP_CLIENT_ID != '' && secrets.SDK_APP_PRIVATE_KEY) || (vars.FOUNDATION_MODULES_APP_CLIENT_ID != '' && secrets.FOUNDATION_MODULES_APP_PRIVATE_KEY) || ((secrets.APP_CLIENT_ID != '' || secrets.APP_ID != '') && secrets.APP_PRIVATE_KEY) || '' }}
+          owner: "agco-idp-demo"
+          repositories: "ai-platform-sdk-mlops"
+          permission-contents: read
+
+      - name: Checkout agco-mlops SDK Source
+        if: steps.validate.outputs.sdk_mode == 'source'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: "agco-idp-demo/ai-platform-sdk-mlops"
+          ref: ${{ steps.validate.outputs.sdk_git_ref }}
+          path: _agco_mlops_src
+          token: ${{ steps.sdk_token.outputs.token }}
+          persist-credentials: false
+
+      - name: Install agco-mlops SDK (Wheel)
+        if: steps.validate.outputs.sdk_mode == 'wheel'
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip keyrings.google-artifactregistry-auth
+          python -m pip install --extra-index-url "${SDK_PYTHON_INDEX_URL}" "agco-mlops[gcp,compile,verify]"
+          if [ -f "pipelines/requirements.txt" ]; then
+            python -m pip install --extra-index-url "${SDK_PYTHON_INDEX_URL}" -r pipelines/requirements.txt
+          fi
+
+
+      - name: Install agco-mlops SDK (Source)
+        if: steps.validate.outputs.sdk_mode == 'source'
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/agco-mlops-src" "${RUNNER_TEMP}/sdk-wheels"
+          mkdir -p "${RUNNER_TEMP}/agco-mlops-src" "${RUNNER_TEMP}/sdk-wheels"
+          cp -a _agco_mlops_src/. "${RUNNER_TEMP}/agco-mlops-src/"
+          rm -rf _agco_mlops_src "${RUNNER_TEMP}/agco-mlops-src/.git"
+          echo "AGCO_MLOPS_SRC_DIR=${RUNNER_TEMP}/agco-mlops-src" >> "$GITHUB_ENV"
+          python -m pip install --upgrade pip wheel
+          python -m pip wheel --wheel-dir "${RUNNER_TEMP}/sdk-wheels" "${RUNNER_TEMP}/agco-mlops-src[gcp,compile,verify]"
+          python -m pip install --no-index --find-links "${RUNNER_TEMP}/sdk-wheels" "agco-mlops[gcp,compile,verify]"
+          if [ -f "pipelines/requirements.txt" ]; then
+            python -m pip install --find-links "${RUNNER_TEMP}/sdk-wheels" -r pipelines/requirements.txt
+          fi
+
+
+      - name: Build & Submit Vertex AI Pipeline
+        env:
+          RESOLVED_ENTRYPOINT: ${{ steps.validate.outputs.entrypoint }}
+          INPUT_DATASET_SOURCE_URI: ${{ inputs.dataset_source_uri }}
+          INPUT_GPU_TYPE: ${{ inputs.gpu_type }}
+          INPUT_GPU_COUNT: ${{ inputs.gpu_count }}
+          INPUT_BUILD_IMAGE: ${{ inputs.build_image }}
+          INPUT_WAIT: ${{ inputs.wait_for_completion }}
+          INPUT_EXTRA_ARGS: ${{ inputs.extra_args }}
+        run: |
+          set -euo pipefail
+          for opt_var in MLFLOW_TRACKING_URI VOXEL51_APP_URL SDK_PYTHON_INDEX_URL SDK_GIT_REF; do
+            if [ -z "${!opt_var:-}" ]; then
+              unset "${opt_var}"
+            fi
+          done
+          agco-mlops verify pipelines/ --allowed-registry "${ARTIFACT_REGISTRY_REPO}" --config "${MLOPS_CONFIG_PATH}"
+          CMD=(bash -- "${RESOLVED_ENTRYPOINT}" --config-path "${MLOPS_CONFIG_PATH}" --submit-vertex)
+          if [ "${INPUT_BUILD_IMAGE}" = "true" ]; then
+            CMD+=(--build-image)
+          fi
+          if [ "${INPUT_WAIT}" = "true" ]; then
+            CMD+=(--wait)
+          fi
+          if [ -n "${INPUT_DATASET_SOURCE_URI:-}" ]; then
+            if [[ ! "${INPUT_DATASET_SOURCE_URI}" =~ ^gs://[a-z0-9._-]+(/[A-Za-z0-9._/@:+-]*)?$ ]]; then
+              echo "::error::Invalid dataset_source_uri '${INPUT_DATASET_SOURCE_URI}'; must be a valid gs:// URI."
+              exit 1
+            fi
+            CMD+=(--dataset-source-uri "${INPUT_DATASET_SOURCE_URI}")
+          fi
+          if [ -n "${INPUT_GPU_TYPE:-}" ]; then
+            if [[ ! "${INPUT_GPU_TYPE}" =~ ^[A-Za-z0-9_-]+$ ]]; then
+              echo "::error::Invalid gpu_type '${INPUT_GPU_TYPE}'"
+              exit 1
+            fi
+            CMD+=(--gpu-type "${INPUT_GPU_TYPE}")
+          fi
+          if [ -n "${INPUT_GPU_COUNT:-}" ]; then
+            if [[ ! "${INPUT_GPU_COUNT}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::Invalid gpu_count '${INPUT_GPU_COUNT}'; must be a positive integer."
+              exit 1
+            fi
+            CMD+=(--gpu-count "${INPUT_GPU_COUNT}")
+          fi
+          if [ -n "${INPUT_EXTRA_ARGS:-}" ]; then
+            if [[ ! "${INPUT_EXTRA_ARGS}" =~ ^[A-Za-z0-9._/:,=+%@[:blank:]-]+$ ]]; then
+              echo "::error::extra_args contains disallowed characters."
+              exit 1
+            fi
+            read -r -a EXTRA_ARR <<< "${INPUT_EXTRA_ARGS}"
+            if [ "${#EXTRA_ARR[@]}" -gt 0 ]; then
+              for tok in "${EXTRA_ARR[@]}"; do
+                case "${tok}" in
+                  -c|-c=*|--config|--config=*|--config-path|--config-path=*|--dataset-source-uri|--dataset-source-uri=*|--gpu-type|--gpu-type=*|--gpu-count|--gpu-count=*|--build-image|--no-build-image|--wait|--submit-vertex|--project|--project=*|--service-account|--service-account=*|--allowed-registry|--allowed-registry=*)
+                    echo "::error::extra_args must not override workflow-managed flag '${tok}'."
+                    exit 1
+                    ;;
+                esac
+              done
+              CMD+=("${EXTRA_ARR[@]}")
+            fi
+          fi
+          "${CMD[@]}"
+
