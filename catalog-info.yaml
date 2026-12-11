@@ -1,0 +1,19 @@
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: "e2e-rc-10-app"
+  description: "Self-serve Argo CD GitOps manifests for e2e-rc-10"
+  annotations:
+    github.com/project-slug: "agco-idp-demo/e2e-rc-10-app"
+    backstage.io/source-location: "url:https://github.com/agco-idp-demo/e2e-rc-10-app/"
+    backstage.io/kubernetes-namespace: "workspace-e2e-rc-10"
+  tags:
+    - gitops
+    - argocd
+    - kustomize
+    - "ml-modeling"
+spec:
+  type: infrastructure
+  lifecycle: experimental
+  owner: "user:default/guest"
+  system: "e2e-rc-10"

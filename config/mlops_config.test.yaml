@@ -1,0 +1,37 @@
+# Validated MLOpsSettings v2.0 profile for e2e-rc-10 (test).
+# Targets AGCO's shared Central Artifact Registry and EU GPU failover regions.
+# Load via:
+#   export MLOPS_CONFIG_PATH="config/mlops_config.test.yaml"
+
+project_id: "${GOOGLE_CLOUD_PROJECT:-prj-t-e2e-rc-10-576b}"
+region: "${GOOGLE_CLOUD_REGION:-europe-west4,europe-west3}"
+default_environment: "gcp"
+default_base_image: "${ARTIFACT_REGISTRY_REPO:-europe-west3-docker.pkg.dev/prj-c-ar-h2h8/containers}/${IMAGE_NAME_PREFIX:-e2e-rc-10-test}-pipeline:${IMAGE_TAG:-latest}"
+allowed_image_registries:
+  - "${ARTIFACT_REGISTRY_REPO:-europe-west3-docker.pkg.dev/prj-c-ar-h2h8/containers}"
+tracking_backend: "mlflow"
+tracking_uri: "${MLFLOW_TRACKING_URI:-}"
+experiment_name: "e2e-rc-10-test"
+
+environments:
+  local:
+    region: "europe-west4,europe-west3"
+    pipeline_root: "./output/e2e-rc-10_local_runs"
+    tracking_uri: "${MLFLOW_TRACKING_URI:-sqlite:///mlflow.db}"
+
+  gcp:
+    project_id: "${GOOGLE_CLOUD_PROJECT:-prj-t-e2e-rc-10-576b}"
+    region: "${GOOGLE_CLOUD_REGION:-europe-west4,europe-west3}"
+    artifact_bucket: "${GCS_STAGING_BUCKET:-gs://prj-t-e2e-rc-10-576b-eu-mlops-staging}"
+    pipeline_root: "${GCS_STAGING_BUCKET:-gs://prj-t-e2e-rc-10-576b-eu-mlops-staging}/pipeline_root"
+    tracking_uri: "${MLFLOW_TRACKING_URI:-}"
+    service_account: "${VERTEX_SERVICE_ACCOUNT:-ml-modeling-sa@prj-t-e2e-rc-10-576b.iam.gserviceaccount.com}"
+    allowed_image_registries:
+      - "${ARTIFACT_REGISTRY_REPO:-europe-west3-docker.pkg.dev/prj-c-ar-h2h8/containers}"
+
+components: {}
+
+continuous_training:
+  enabled: false
+  pubsub_topic: null
+  pipeline_template_uri: null
